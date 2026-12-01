@@ -1,0 +1,248 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { loadEnvFile } from "node:process";
+import type { Member } from "../lib/auth";
+import { campaignAction } from "../lib/campaigns";
+import { campaignOutcomes, campaignReport } from "../lib/campaign-report";
+import { demoMode } from "../lib/config";
+import { plainMail } from "../lib/content";
+import { crmAction } from "../lib/crm";
+import { database, lockWorkspace, transaction } from "../lib/db";
+import type { Action, Graph } from "../lib/domain";
+import { quotaDay } from "../lib/email-capacity";
+import { submitInquiry, updatePreference } from "../lib/intake";
+import { planWork, runWorker } from "../lib/journey-worker";
+import { claimMessage, deliver, enqueue, finishMessage } from "../lib/outbox";
+import { handleResendEvent } from "../lib/resend-events";
+
+loadEnvFile(".env.local");
+assert.ok(demoMode(),"Use the isolated synthetic workspace.");
+const db = database();
+const [owner] = await db<Member[]>`select id,name,role from crm.members where role='owner'`;
+const [staff] = await db<Member[]>`select id,name,role from crm.members where role='staff'`;
+const [buyer] = await db<{id:string}[]>`select id from crm.stages where pipeline='buyer' and outcome='open' order by position limit 1`;
+const [seller] = await db<{id:string}[]>`select id from crm.stages where pipeline='seller' and outcome='open' order by position limit 1`;
+const [won] = await db<{id:string}[]>`select id from crm.stages where pipeline='buyer' and outcome='won' limit 1`;
+const suffix = randomUUID().slice(0,8);
+const now = new Date();
+function invoke(input: Action, when = now, actor = owner) {
+  return transaction(async (sql) => {
+    await lockWorkspace(sql);
+    return await crmAction(sql,actor,input) ?? campaignAction(sql,actor,input,when);
+  });
+}
+const getId = (result: unknown) => (result as {id:string}).id;
+const address = (name: string) => name + "-" + suffix + "@crm.test";
+const proofDate = new Date(now.getTime()-2*86400_000).toISOString().slice(0,10);
+
+try {
+  const listing = getId(await invoke({action:"listing.save",title:"Bayside home",address:"92 Demo Lane, Example City",
+    ownerId:staff.id,published:true}));
+  const future = new Date(now.getTime()+86400_000);
+  const event = getId(await invoke({action:"openHouse.save",listingId:listing,published:true,startsAt:now.toISOString(),endsAt:future.toISOString()}));
+  const [{slug}] = await db`select slug from crm.open_houses where id=${event}`;
+  const [{slug: listingSlug}] = await db`select slug from crm.listings where id=${listing}`;
+  const visitor = address("guest");
+  const input = {name:"One Guest",message:"Open house",email:visitor,phone:"",optIn:false,receipt:true,propertySlug:slug};
+  await submitInquiry({...input,visitorRole:"buyer",hasAgent:false,submissionId:randomUUID()},null,now);
+  await submitInquiry({...input,visitorRole:"seller",hasAgent:true,submissionId:randomUUID()},null,now);
+  const [visit] = await db`select id,contact_id,task_id,owner_id,visitor_role,visitor_has_agent from crm.inquiries where open_house_id=${event}`;
+  const [totals] = await db`select
+     (select count(*)::int from crm.inquiries where open_house_id=${event}) as visits,
+     (select count(*)::int from crm.tasks where contact_id=${visit.contact_id}) as tasks,
+     (select count(*)::int from crm.outbox where recipient=${visitor} and kind='receipt') as receipts,
+     (select opted_in from crm.contacts where id=${visit.contact_id}) as opted_in`;
+  assert.deepEqual(totals,{visits:1,tasks:1,receipts:1,opted_in:false});
+  assert.equal(visit.owner_id,staff.id);
+  assert.equal(visit.visitor_role,"buyer");
+  assert.equal(visit.visitor_has_agent,false);
+  assert.equal((await db`select owner_id from crm.contacts where id=${visit.contact_id}`)[0].owner_id,staff.id);
+  await submitInquiry({...input,receipt:false,propertySlug:listingSlug,preferredAt:future.toISOString(),submissionId:randomUUID()},null,now);
+  const [showing] = await db`select id from crm.inquiries where contact_id=${visit.contact_id} and showing_status='requested'`;
+  await invoke({action:"showing.save",id:showing.id,status:"confirmed",when:future.toISOString()});
+  const [confirmed] = await db`select showing_status from crm.inquiries where id=${showing.id}`;
+  assert.equal(confirmed.showing_status,"confirmed");
+  const buyerDeal = getId(await invoke({action:"lead.convert",id:visit.id,title:"Buyer deal",stageId:buyer.id,amountCents:80000}));
+  const sellerDeal = getId(await invoke({action:"deal.save",title:"Seller deal",contactId:visit.contact_id,stageId:seller.id,
+    ownerId:staff.id,amountCents:120000,closeOn:null,notes:""}));
+  const [handoff] = await db`select d.listing_id,t.deal_id from crm.deals d join crm.tasks t on t.id=${visit.task_id} where d.id=${buyerDeal}`;
+  assert.deepEqual(handoff,{listing_id:listing,deal_id:buyerDeal});
+  await assert.rejects(invoke({action:"deal.stage",id:sellerDeal,stageId:buyer.id}),/this deal’s pipeline/);
+  await invoke({action:"deal.stage",id:buyerDeal,stageId:won.id});
+  const [person] = await db`select tags from crm.contacts where id=${visit.contact_id}`;
+  assert.ok(person.tags.includes("past-client"));
+  console.log("Verified listing capture, one visit and receipt, showing confirmation, two deal pipelines, and the past-client handoff.");
+
+  const direct = {action:"contact.email",id:visit.contact_id,recipient:visitor,subject:"About your showing",
+    body:"Tuesday is open for a tour.",intentId:randomUUID(),context:{kind:"inquiry",id:showing.id}} as const;
+  const queued = await Promise.all([invoke(direct,now,staff),invoke(direct,now,staff)]);
+  assert.equal(getId(queued[0]),getId(queued[1]));
+  assert.deepEqual((await db`select kind,recipient,queued_by, inquiry_id,deal_id from crm.outbox where id=${getId(queued[0])}`)[0],
+    {kind:"direct",recipient:visitor,queued_by:staff.id,inquiry_id:showing.id,deal_id:null});
+  await assert.rejects(invoke({...direct,body:"Different body"},now,staff),/different details/);
+  await assert.rejects(invoke({...direct,intentId:randomUUID(),recipient:address("stale")},now,staff),/address changed/);
+  await assert.rejects(invoke({...direct,intentId:randomUUID(),context:{kind:"deal",id:buyerDeal}},now,staff),/open inquiry or active deal/);
+  assert.equal((await db`select opted_in from crm.contacts where id=${visit.contact_id}`)[0].opted_in,false);
+  console.log("Verified staff can queue one contextual email, idempotent retries, stale address protection, and unchanged marketing eligibility.");
+
+  const csv = "email,permission_date,source,evidence_reference\n" + visitor + "," + proofDate + ",Permission form,Permission record unit-1";
+  await assert.rejects(invoke({action:"permission.preview",csv},now,staff),/manager/);
+  const permission = await invoke({action:"permission.preview",csv}) as {ready:number;previewToken:string};
+  assert.equal(permission.ready,1);
+  const before = await db`select count(*)::int as total from crm.events where contact_id=${visit.contact_id}`;
+  assert.deepEqual((await invoke({action:"permission.import",csv,previewToken:permission.previewToken,verified:true}) as {imported:number}).imported,1);
+  assert.deepEqual(await db`select count(*)::int as total from crm.events where contact_id=${visit.contact_id}`,before);
+  const [proof] = await db`select opted_in,evidence_reference,actor_id from crm.consent_history where contact_id=${visit.contact_id}`;
+  assert.deepEqual(proof,{opted_in:true,evidence_reference:"Permission record unit-1",actor_id:owner.id});
+  await invoke({action:"contact.consent",id:visit.contact_id,optedIn:false,source:"Withdrew permission",effectiveOn:proofDate});
+  await assert.rejects(invoke({action:"contact.consent",id:visit.contact_id,optedIn:true,source:"Stale opt-in",effectiveOn:proofDate}),/older than a newer preference/);
+  assert.equal((await invoke({action:"permission.preview",csv}) as {ready:number}).ready,0);
+  await assert.rejects(invoke({action:"permission.import",csv,previewToken:permission.previewToken,verified:true}),/fresh preview/);
+  console.log("Verified evidence review, manager approval, replay protection, and newer withdrawal precedence.");
+
+  const template = getId(await invoke({action:"template.save",name:"Bound property follow-up",
+    subject:"Visiting {{listing_address}}",html:"<p>Thanks for visiting on {{event_date}}.</p>"}));
+  const graph: Graph = { trigger:{kind:"manual"},property:{kind:"open-house",id:event},nodes:[
+    {id:"start",kind:"start",next:"send"}, {id:"send",kind:"email",templateId:template,next:"end"},{id:"end",kind:"end"},
+  ]};
+  const journey = getId(await invoke({action:"journey.save",name:"Pausing a property journey",graph}));
+  const first = await invoke({action:"journey.publish",id:journey}) as {versionId:string};
+  await invoke({action:"journey.pause",id:journey,paused:true});
+  await invoke({action:"listing.save",id:listing,title:"Bayside home",address:"94 Demo Lane, Example City",ownerId:staff.id,published:true});
+  const published = await invoke({action:"journey.publish",id:journey}) as {versionId:string};
+  assert.notEqual(published.versionId,first.versionId);
+  const [paused] = await db`select j.status,a.graph->'propertyContext'->>'address' as original,b.graph->'propertyContext'->>'address' as revised
+    from crm.journeys j join crm.journey_versions a on a.id=${first.versionId} join crm.journey_versions b on b.id=j.current_version_id where j.id=${journey}`;
+  assert.deepEqual(paused,{status:"paused",original:"92 Demo Lane, Example City",revised:"94 Demo Lane, Example City"});
+  await invoke({action:"journey.pause",id:journey,paused:false});
+  assert.equal((await db`select status from crm.journeys where id=${journey}`)[0].status,"active");
+  console.log("Verified property context snapshots and explicit Resume after publishing a paused journey.");
+
+  const otherEvent = getId(await invoke({action:"openHouse.save",listingId:listing,published:true,startsAt:now.toISOString(),endsAt:future.toISOString()}));
+  const [{slug: otherSlug}] = await db`select slug from crm.open_houses where id=${otherEvent}`;
+  const olderEmail = address("before-activation");
+  const optInVisit = (email: string, propertySlug: string) =>
+    submitInquiry({...input,email,propertySlug,receipt:false,optIn:true,submissionId:randomUUID()},null,new Date());
+  async function confirm(email: string) {
+    const [{body}] = await db`select payload->>'text' as body from crm.outbox where kind='confirmation' and recipient=${email}`;
+    const token = /\/confirm\/([\w.-]+)/.exec(String(body))?.[1];
+    assert.ok(token);
+    await updatePreference(token,"confirm");
+  }
+  await optInVisit(olderEmail,slug);
+  const autoGraph: Graph = {...graph, trigger:{kind:"property.received"}};
+  const auto = getId(await invoke({action:"journey.save",name:"On new check-in",graph:autoGraph}));
+  await assert.rejects(invoke({action:"journey.publish",id:auto},new Date(),staff),/manager/);
+  const activation = new Date();
+  await invoke({action:"journey.publish",id:auto},activation);
+  // The eligible event is written only after confirmation. A pre-activation visit stays historical.
+  const optedAlready = address("already-opted");
+  await db`insert into crm.contacts (name,email,opted_in) values ('Existing consent',${optedAlready},true)`;
+  await optInVisit(optedAlready,slug);
+  await optInVisit(optedAlready,slug);
+  const newGuest = address("opt-in-after-check-in");
+  const otherGuest = address("other-event");
+  await optInVisit(newGuest,slug);
+  await optInVisit(otherGuest,otherSlug);
+  await planWork(new Date());
+  const enrollmentEmails = async () => (await db<{email:string}[]>`select c.email from crm.enrollments e join crm.contacts c on c.id=e.contact_id
+    where e.journey_id=${auto} order by c.email`).map((row) => row.email);
+  assert.deepEqual(await enrollmentEmails(),[optedAlready]);
+  await confirm(newGuest);
+  await confirm(otherGuest);
+  await confirm(olderEmail);
+  await confirm(newGuest);
+  await planWork(new Date(Date.now()+100));
+  assert.deepEqual(await enrollmentEmails(),[optedAlready,newGuest].sort());
+  assert.equal((await db`select count(*)::int as count from crm.events e join crm.contacts c on c.id=e.contact_id
+    where e.kind='property.received' and c.email=${newGuest}`)[0].count,1);
+  console.log("Verified event-scoped automatic follow-up, double opt-in, retry safety, and no replay of visits from before activation.");
+
+  const [suppressedContact] = await db`select c.id as contact_id,i.id as inquiry_id from crm.contacts c join crm.inquiries i on i.contact_id=c.id where c.email=${otherGuest}`;
+  await db`insert into crm.suppression (email,reason) values (${otherGuest},'bounced')`;
+  await assert.rejects(invoke({...direct, id:suppressedContact.contact_id,recipient:otherGuest,intentId:randomUUID(),
+    context:{kind:"inquiry",id:suppressedContact.inquiry_id}},now,staff),/suppressed/);
+  await assert.rejects(invoke({action:"contact.consent",id:suppressedContact.contact_id,optedIn:true,source:"Blocked contact",effectiveOn:proofDate}),
+    /suppressed/);
+
+  const sharedNetwork = "192.0.2.10";
+  const rateTime = new Date(Math.floor(Date.now()/600_000)*600_000);
+  for (let n=0; n<40; n++) {
+    await submitInquiry({...input,receipt:false,submissionId:randomUUID(),propertySlug:otherSlug,email:address("network-"+n)},sharedNetwork,rateTime);
+  }
+  await assert.rejects(submitInquiry({...input,receipt:false,submissionId:randomUUID(),propertySlug:otherSlug,email:address("network-extra")},sharedNetwork,rateTime),/multiple requests/);
+  console.log("Verified a shared open-house network can submit 40 visits within a ten-minute window and retains a rate limit.");
+
+  // The far-future quota cell and synthetic inbox event exercise the true worker without touching a sender.
+  const sendAt = new Date("2031-06-03T17:00:00Z");
+  const sendDay = quotaDay(sendAt);
+  await db`update crm.outbox set state='cancelled' where state='queued'`;
+  await db`update crm.enrollments set status='stopped' where status='active'`;
+  const tag = "quota-" + suffix;
+  await db`insert into crm.contacts (name,email,opted_in,tags)
+    select 'Quota visitor ' || n,'visitor-' || n || '-' || ${suffix}::text || '@crm.test',true,array[${tag}::text] from generate_series(1,100) n`;
+  const segment = getId(await invoke({action:"segment.save",name:"Quota audience",filter:{tags:[tag],status:null}}));
+  const generic = getId(await invoke({action:"template.save",name:"Market note",subject:"Market note",html:"<p>Here is the market update.</p>"}));
+  const broadcast = getId(await invoke({action:"broadcast.save",name:"Market note",segmentId:segment,templateId:generic}));
+  const request = { id:broadcast,scheduledAt:sendAt.toISOString() };
+  const [journeyContact] = await db`insert into crm.contacts (name,email,opted_in)
+    values ('Journey recipient',${address("journey")},true) returning id`;
+  const mixture = getId(await invoke({action:"journey.save",name:"Queue mixture",graph:{trigger:{kind:"manual"},nodes:[
+    {id:"start",kind:"start",next:"email"},{id:"email",kind:"email",templateId:generic,next:"end"},{id:"end",kind:"end"},
+  ]}}));
+  await invoke({action:"journey.publish",id:mixture},sendAt);
+  await invoke({action:"journey.enroll",id:mixture,contactIds:[journeyContact.id]},sendAt);
+  await planWork(sendAt);
+  await handleResendEvent("received-" + suffix,{type:"email.received",created_at:sendAt.toISOString(),
+    data:{email_id:"external-" + suffix,from:address("sender"),to:["unknown@crm.test"]}});
+  await transaction((sql) => enqueue(sql,{kind:"test",now:sendAt,mail:plainMail(address("test"),"Approved fixture","Synthetic test.")}));
+  const directLater = getId(await invoke({...direct,intentId:randomUUID()},new Date(sendAt.getTime()+1),staff));
+  const crowded = await invoke({action:"broadcast.preview",...request}) as {available:number;total:number;previewToken:string};
+  assert.deepEqual([crowded.total,crowded.available],[100,96]);
+  await assert.rejects(invoke({action:"broadcast.approve",...request,previewToken:crowded.previewToken}),/exceeds/);
+  await db`update crm.contacts set opted_in=false where email in ${db([97,98,99,100].map((n) => "visitor-"+n+"-"+suffix+"@crm.test"))}`;
+  const ready = await invoke({action:"broadcast.preview",...request}) as typeof crowded;
+  assert.equal(ready.total,96);
+  await invoke({action:"broadcast.approve",...request,previewToken:ready.previewToken});
+  const second = getId(await invoke({action:"broadcast.save",name:"Overlap",segmentId:segment,templateId:generic}));
+  const overlap = await invoke({action:"broadcast.preview",id:second,scheduledAt:sendAt.toISOString()}) as typeof crowded;
+  assert.equal(overlap.total,0);
+  const firstClaim = await claimMessage(sendAt);
+  assert.equal(firstClaim?.kind,"test");
+  const throttleUntil = new Date(sendAt.getTime()+5*60_000);
+  await finishMessage(firstClaim!,{state:"retry",note:"Synthetic throttling",definite:true,holdUntil:throttleUntil},sendAt);
+  assert.equal(await claimMessage(sendAt),null);
+  const directClaim = await claimMessage(throttleUntil);
+  assert.equal(directClaim?.id,directLater);
+  await finishMessage(directClaim!,await deliver(directClaim!),throttleUntil);
+  const retried = await claimMessage(throttleUntil);
+  assert.equal(retried?.id,firstClaim?.id);
+  await finishMessage(retried!,await deliver(retried!),throttleUntil);
+  for (let tick = 1; tick <= 4; tick++) await runWorker({now:new Date(sendAt.getTime()+tick*5*60_000)});
+  const [usage] = await db`select count(*)::int as used from crm.email_slots where day=${sendDay} and attempted_at is not null`;
+  assert.equal(usage.used,99);
+  const report = await transaction((sql) => campaignReport(sql,"broadcast",broadcast,"",4));
+  assert.equal((await db`select state from crm.outbox where id=${directLater}`)[0].state,"simulated");
+  assert.deepEqual([report.simulated,report.total,report.page,report.rows.length],[96,96,4,21]);
+  assert.equal(await transaction(async (sql) => (await campaignOutcomes(sql,"broadcast",broadcast)).length),96);
+  const extra = await transaction((sql) => enqueue(sql,{kind:"test",now:sendAt,mail:plainMail(address("extra"),"Extra","Synthetic test.")}));
+  await runWorker({now:new Date(sendAt.getTime()+30*60_000)});
+  assert.deepEqual((await db`select state from crm.outbox where id=${extra ?? null}`)[0],{state:"queued"});
+  await runWorker({now:new Date("2031-06-04T00:00:00Z")});
+  assert.deepEqual((await db`select state from crm.outbox where id=${extra ?? null}`)[0],{state:"simulated"});
+  const late = getId(await invoke({action:"broadcast.save",name:"Expired market note",segmentId:segment,templateId:generic}));
+  const nextDate = new Date("2031-06-04T17:00:00Z");
+  const lateRequest = {id:late,scheduledAt:nextDate.toISOString()};
+  const lateView = await invoke({action:"broadcast.preview",...lateRequest}) as typeof crowded & {last:Date};
+  assert.ok(lateView.available>=96);
+  await invoke({action:"broadcast.approve",...lateRequest,previewToken:lateView.previewToken});
+  const claim = await claimMessage(nextDate);
+  assert.equal(claim?.kind,"broadcast");
+  await finishMessage(claim!,{state:"retry",note:"Acceptance was uncertain."},nextDate);
+  await runWorker({now:new Date(lateView.last)});
+  const lateReport = await transaction((sql) => campaignReport(sql,"broadcast",late));
+  assert.deepEqual([lateReport.missed,lateReport.review,lateReport.simulated],[95,1,0]);
+  console.log("Verified shared UTC cap, inbound headroom, reservations, retries, UTC reset, full results, and cutoff.");
+} finally {
+  await db.end();
+}

@@ -1,0 +1,31 @@
+project_id = "real-estate-crm"
+
+[api]
+enabled = true
+port = 55721
+schemas = ["public", "graphql_public"]
+max_rows = 1000
+
+[db]
+port = 55722
+shadow_port = 55720
+major_version = 17
+
+[studio]
+enabled = true
+port = 55723
+
+[local_smtp]
+enabled = true
+port = 55724
+
+[auth]
+enabled = true
+site_url = "http://127.0.0.1:4374"
+additional_redirect_urls = ["http://127.0.0.1:4374/auth/callback", "http://localhost:4374/auth/callback"]
+enable_signup = false
+jwt_expiry = 3600
+
+[auth.email]
+enable_signup = true
+enable_confirmations = false
