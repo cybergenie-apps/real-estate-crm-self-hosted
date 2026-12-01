@@ -23,4 +23,4 @@ If you are using a coding agent, give it this instruction.
 
 > Read the setup guide, start the synthetic demo, and run the repository checks. Show me the listing inquiry, open-house check-in, and campaign review. Confirm before setting up hosted services or sending real mail.
 
-This repository is based on [Cyber Genie Sales CRM](https://github.com/cybergenie-apps/sales-crm-self-hosted). The software is source-available under [Elastic License 2.0](LICENSE).
+This repository is based on [Cyber Genie Sales CRM](https://github.com/cybergenie-apps/sales-crm-email-campaigns). The software is source-available under [Elastic License 2.0](LICENSE).
